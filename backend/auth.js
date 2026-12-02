@@ -6,6 +6,7 @@ import {
   timingSafeEqual
 } from 'node:crypto';
 import { promisify } from 'node:util';
+import express from 'express';
 
 const deriveKey = promisify(scrypt);
 
@@ -227,6 +228,88 @@ export function setupAuth(app, db) {
     }
 
     res.json({ user });
+  });
+
+
+
+  // profile-photos-v11: private, per-account photo storage, max 2 MB, no SVG.
+  const photoTypes = ['image/jpeg','image/png','image/webp'];
+  const photoBytes = express.raw({ type: photoTypes, limit: '2mb' });
+  function recognizedPhoto(buf) {
+    if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+    if (buf.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) return 'image/png';
+    if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+    if (buf.toString('ascii',0,4) === 'RIFF' && buf.toString('ascii',8,12) === 'WEBP') return 'image/webp';
+    return null;
+  }
+  app.get('/api/auth/avatar', requireAuth(db), (req,res) => {
+    const photo = db.prepare('SELECT mime_type, data FROM user_profile_photos WHERE user_id = ?').get(req.user.id);
+    res.set('Cache-Control','private, no-store');
+    res.set('X-Content-Type-Options','nosniff');
+    if (!photo) return res.status(404).end();
+    res.type(photo.mime_type).send(photo.data);
+  });
+  app.put('/api/auth/avatar', requireAuth(db), photoBytes, (req,res) => {
+    const photo = req.body;
+    const detected = recognizedPhoto(photo);
+    if (!detected || detected !== req.headers['content-type'] || photo.length > 2*1024*1024) {
+      return res.status(400).json({error:'Upload a JPG, PNG, or WebP image no larger than 2 MB.'});
+    }
+    db.prepare(`INSERT INTO user_profile_photos (user_id, mime_type, data, updated_at)
+      VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(user_id) DO UPDATE SET mime_type=excluded.mime_type,
+        data=excluded.data, updated_at=CURRENT_TIMESTAMP`)
+      .run(req.user.id, detected, photo);
+    res.json({ok:true});
+  });
+  app.delete('/api/auth/avatar', requireAuth(db), (req,res) => {
+    db.prepare('DELETE FROM user_profile_photos WHERE user_id = ?').run(req.user.id);
+    res.json({ok:true});
+  });
+
+  // profile-settings-v2: authenticated account details and per-user preferences.
+  app.put('/api/auth/profile', requireAuth(db), (req, res) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    if (name.length < 2 || name.length > 100) return res.status(400).json({ error: 'Name must be 2–100 characters.' });
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ error: 'Enter a valid email address.' });
+    }
+    try {
+      db.prepare('UPDATE users SET name = ?, email = ? WHERE id = ?').run(name, email, req.user.id);
+      res.json({ user: { id: req.user.id, name, email } });
+    } catch (err) {
+      if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') return res.status(409).json({error:'That email is already in use.'});
+      console.error('Profile update failed:', err);
+      res.status(500).json({error:'Unable to update profile.'});
+    }
+  });
+
+  const preferenceKeys = ['university', 'major', 'weeklyHours', 'sessionMinutes'];
+  app.get('/api/auth/preferences', requireAuth(db), (req,res) => {
+    const rows = db.prepare('SELECT key, value FROM user_settings WHERE user_id = ?').all(req.user.id);
+    const settings = Object.fromEntries(rows.filter(r => preferenceKeys.includes(r.key)).map(r=>[r.key,r.value]));
+    res.json({preferences:settings});
+  });
+  app.put('/api/auth/preferences', requireAuth(db), (req,res) => {
+    const b = req.body ?? {};
+    const university = typeof b.university === 'string' ? b.university.trim() : '';
+    const major = typeof b.major === 'string' ? b.major.trim() : '';
+    const hours = Number(b.weeklyHours);
+    const minutes = Number(b.sessionMinutes);
+    if (university.length > 100 || major.length > 100 || !Number.isInteger(hours) || hours < 1 || hours > 80 || ![25,45,60,90].includes(minutes)) {
+      return res.status(400).json({error:'Please check your study preferences.'});
+    }
+    const prefs = {university, major, weeklyHours:String(hours), sessionMinutes:String(minutes)};
+    const put = db.prepare(`INSERT INTO user_settings(user_id, key, value) VALUES (?, ?, ?)
+      ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value`);
+    try {
+      db.transaction(()=>{ for (const [key,value] of Object.entries(prefs)) put.run(req.user.id,key,value); })();
+      res.json({preferences:prefs});
+    } catch(err) {
+      console.error('Preferences update failed:',err);
+      res.status(500).json({error:'Unable to save preferences.'});
+    }
   });
 
   app.post('/api/auth/logout', (req, res) => {
